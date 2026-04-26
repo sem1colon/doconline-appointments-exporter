@@ -1,9 +1,17 @@
 
 # DocOnline Appointments Fetcher
 
-Fetches all **fulfilled** appointments for a date range and writes them to a CSV.
+Exports fulfilled appointments to CSV — available as a **local web UI** or a **terminal CLI**.
 
-## Usage
+## Web UI (recommended)
+
+```bash
+python3 server.py
+```
+
+Opens `http://localhost:8765` in your browser automatically. Fill in your credentials and date range, watch live progress, then download the CSV.
+
+## CLI
 
 ```bash
 python3 fetch_appointments.py
@@ -11,14 +19,7 @@ python3 fetch_appointments.py
 python3 fetch_appointments.py --output my_report.csv
 ```
 
-On each run you will be prompted for:
-
-1. **Email** — your DocOnline doctor login email
-2. **Password** — your password (hidden input)
-3. **Start date** — in `YYYY-MM-DD` format
-4. **End date** — in `YYYY-MM-DD` format
-
-The script logs in automatically (no `headers.json` needed), pages through all appointments in the date range, and fetches per-appointment details in parallel (10 threads by default).
+Prompts for email, password, start date, and end date interactively.
 
 ## Output columns
 
@@ -29,16 +30,17 @@ The script logs in automatically (no `headers.json` needed), pages through all a
 | Name | Patient full name |
 | Age | Patient age |
 | Gender | Patient gender |
-| Appointment Date | Appointment time (IST) |
+| Appointment Date | Appointment time (IST, DD-MM-YYYY HH:MM:SS) |
 | Follow-up Date | Follow-up date if set |
 | Diagnosis Info | ICD code descriptions |
 
 ## Requirements
 
-- Python 3.10+ (standard library only, no third-party packages needed)
+- Python 3.10+ (standard library only — no pip installs needed)
 
 ## Notes
 
-- `headers.json` is no longer required or used.
-- Appointment details are fetched concurrently; tune `DETAIL_WORKERS` in the script if you hit rate limits.
+- No `headers.json` required — login is handled automatically.
+- Detail API calls are parallelised (10 threads); tune `DETAIL_WORKERS` in `fetch_appointments.py` if needed.
+- Generated CSV files are git-ignored.
 

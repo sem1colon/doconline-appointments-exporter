@@ -50,18 +50,18 @@ def prompt_date_range() -> tuple[datetime.date, datetime.date]:
     print("\n=== Date Range ===")
     while True:
         try:
-            start = datetime.datetime.strptime(input("Start date (YYYY-MM-DD): ").strip(), "%Y-%m-%d").date()
+            start = datetime.datetime.strptime(input("Start date (DD-MM-YYYY): ").strip(), "%d-%m-%Y").date()
             break
         except ValueError:
-            print("  Invalid format, please use YYYY-MM-DD.")
+            print("  Invalid format, please use DD-MM-YYYY.")
     while True:
         try:
-            end = datetime.datetime.strptime(input("End date   (YYYY-MM-DD): ").strip(), "%Y-%m-%d").date()
+            end = datetime.datetime.strptime(input("End date   (DD-MM-YYYY): ").strip(), "%d-%m-%Y").date()
             if end >= start:
                 break
             print("  End date must be on or after start date.")
         except ValueError:
-            print("  Invalid format, please use YYYY-MM-DD.")
+            print("  Invalid format, please use DD-MM-YYYY.")
     return start, end
 
 
@@ -71,25 +71,15 @@ def prompt_date_range() -> tuple[datetime.date, datetime.date]:
 
 def login(email: str, password: str) -> Dict[str, str]:
     """Authenticate with DocOnline and return session headers for API calls."""
+    import re as _re
     jar = CookieJar()
     opener = request.build_opener(request.HTTPCookieProcessor(jar))
 
-    # Step 1: fetch CSRF cookie (Laravel Sanctum)
-    logging.info("Fetching CSRF cookie…")
-    csrf_req = request.Request(
-        f"{BASE_URL}/sanctum/csrf-cookie",
-        headers={
-            "Accept": "application/json",
-            "Referer": f"{BASE_URL}/doctor",
-            "User-Agent": "Mozilla/5.0",
-            "X-Requested-With": "XMLHttpRequest",
-        },
+    UA = (
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+        "AppleWebKit/605.1.15 (KHTML, like Gecko) "
+        "Version/26.3.1 Safari/605.1.15"
     )
-    try:
-        with opener.open(csrf_req, timeout=30):
-            pass
-    except error.HTTPError as e:
-        e.read()  # drain response body
 
     def extract_xsrf() -> str:
         for cookie in jar:
@@ -97,35 +87,83 @@ def login(email: str, password: str) -> Dict[str, str]:
                 return parse.unquote(cookie.value)
         return ""
 
-    xsrf_token = extract_xsrf()
+    # Step 1: Load the login page to get session cookie + hidden _token
+    logging.info("Loading login page…")
+    page_req = request.Request(
+        f"{BASE_URL}/doctor/login",
+        headers={
+            "Accept": "text/html,application/xhtml+xml,*/*",
+            "User-Agent": UA,
+        },
+    )
+    csrf_token = ""
+    try:
+        with opener.open(page_req, timeout=30) as resp:
+            html = resp.read().decode("utf-8", errors="ignore")
+            # Look for hidden _token input field (Laravel form token)
+            m = _re.search(r'<input[^>]+name=["\']_token["\'][^>]+value=["\']([^"\']+)["\']', html)
+            if not m:
+                m = _re.search(r'<meta[^>]+name=["\']csrf-token["\'][^>]+content=["\']([^"\']+)["\']', html)
+            if m:
+                csrf_token = m.group(1)
+                logging.info(f"CSRF _token found: {csrf_token[:20]}…")
+            else:
+                logging.warning("No CSRF _token found in login page HTML")
+    except error.HTTPError as e:
+        body = e.read().decode("utf-8", errors="ignore")
+        logging.error(f"Could not load login page: {e.code} {body[:200]}")
+        sys.exit(1)
 
-    # Step 2: POST credentials
+    xsrf_token = extract_xsrf()
+    logging.info(f"XSRF-TOKEN from cookie: {'yes' if xsrf_token else 'missing'}")
+
+    # Step 2: POST form credentials (application/x-www-form-urlencoded with _token)
     logging.info("Logging in…")
-    payload = parse.urlencode({"email": email, "password": password}).encode()
+    form_data = parse.urlencode({
+        "_token": csrf_token,
+        "email": email,
+        "password": password,
+    }).encode()
+
+    login_headers: Dict[str, str] = {
+        "Accept": "text/html,application/xhtml+xml,*/*",
+        "Content-Type": "application/x-www-form-urlencoded",
+        "Origin": BASE_URL,
+        "Referer": f"{BASE_URL}/doctor/login",
+        "User-Agent": UA,
+    }
+    if xsrf_token:
+        login_headers["X-XSRF-TOKEN"] = xsrf_token
+
     login_req = request.Request(
         f"{BASE_URL}/doctor/login",
-        data=payload,
-        headers={
-            "Accept": "application/json",
-            "Content-Type": "application/x-www-form-urlencoded",
-            "Referer": f"{BASE_URL}/doctor",
-            "User-Agent": "Mozilla/5.0",
-            "X-Requested-With": "XMLHttpRequest",
-            "X-XSRF-TOKEN": xsrf_token,
-        },
+        data=form_data,
+        headers=login_headers,
         method="POST",
     )
     try:
-        with opener.open(login_req, timeout=30):
-            pass
+        with opener.open(login_req, timeout=30) as resp:
+            resp.read()
         logging.info("Login successful.")
     except error.HTTPError as e:
         body = e.read().decode("utf-8", errors="ignore")
-        logging.error(f"Login failed: {e.code} {e.reason}")
-        print(f"\nLogin failed ({e.code}): {body[:300]}", file=sys.stderr)
+        logging.error(f"Login failed: {e.code} {e.reason}\n{body[:500]}")
+        print(f"\nLogin failed ({e.code} {e.reason}):\n{body[:500]}", file=sys.stderr)
         sys.exit(1)
 
-    # Rebuild cookie string and get updated XSRF token
+    # After login, fetch Sanctum CSRF cookie so API calls have a fresh XSRF token
+    try:
+        with opener.open(
+            request.Request(
+                f"{BASE_URL}/sanctum/csrf-cookie",
+                headers={"Accept": "application/json", "Referer": f"{BASE_URL}/doctor", "User-Agent": UA, "X-Requested-With": "XMLHttpRequest"},
+            ),
+            timeout=30,
+        ):
+            pass
+    except Exception:
+        pass
+
     cookie_str = "; ".join(f"{c.name}={c.value}" for c in jar)
     xsrf_token = extract_xsrf()
 
@@ -134,12 +172,9 @@ def login(email: str, password: str) -> Dict[str, str]:
         "Accept-Encoding": "gzip, deflate, br",
         "Cookie": cookie_str,
         "DocOnline-Api": "2022-09-12",
+        "Origin": BASE_URL,
         "Referer": f"{BASE_URL}/doctor",
-        "User-Agent": (
-            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-            "AppleWebKit/605.1.15 (KHTML, like Gecko) "
-            "Version/26.3.1 Safari/605.1.15"
-        ),
+        "User-Agent": UA,
         "X-Requested-With": "XMLHttpRequest",
         "X-XSRF-TOKEN": xsrf_token,
     }
@@ -213,11 +248,20 @@ def fetch_fulfilled_in_range(
         if not records:
             break
 
+        page_oldest: Optional[datetime.date] = None
         for r in records:
+            scheduled = r.get("scheduled_at", "")
+            if scheduled:
+                try:
+                    appt_date = datetime.datetime.fromisoformat(scheduled.rstrip("Z")).date()
+                    if page_oldest is None or appt_date < page_oldest:
+                        page_oldest = appt_date
+                except Exception:
+                    pass
+
             if str(r.get("is_fulfilled", "")).strip().lower() != "fulfilled":
                 continue
             # Client-side date guard in case the API ignores date params
-            scheduled = r.get("scheduled_at", "")
             if scheduled:
                 try:
                     appt_date = datetime.datetime.fromisoformat(scheduled.rstrip("Z")).date()
@@ -228,6 +272,12 @@ def fetch_fulfilled_in_range(
             collected.append(r)
 
         logging.info(f"Page {page}/{last_page} — {len(collected)} fulfilled records so far")
+
+        # API returns newest-first; if the oldest record on this page is already
+        # before our start date, all subsequent pages will be even older — stop early.
+        if page_oldest is not None and page_oldest < start:
+            logging.info(f"Oldest record on page {page} ({page_oldest}) is before start date — stopping early.")
+            break
 
         if page >= last_page:
             break
@@ -257,7 +307,7 @@ def convert_utc_to_ist(dt_str: str) -> str:
                     continue
         if dt is None:
             return dt_str
-        return (dt + datetime.timedelta(hours=5, minutes=30)).strftime("%Y-%m-%d %H:%M:%S")
+        return (dt + datetime.timedelta(hours=5, minutes=30)).strftime("%d-%m-%Y %H:%M:%S")
     except Exception:
         return dt_str
 

@@ -32,7 +32,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(
 BASE_URL = "https://app.doconline.com"
 APPOINTMENTS_URL = f"{BASE_URL}/doctor/appointments/previous"
 PER_PAGE = 50
-DETAIL_WORKERS = 10  # parallel threads for fetching appointment details
+DETAIL_WORKERS = 12  # good default for Apple Silicon laptops; network-bound workload
 
 
 # ---------------------------------------------------------------------------

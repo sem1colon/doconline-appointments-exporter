@@ -1,188 +1,324 @@
 #!/usr/bin/env python3
 """
-Simple fetcher: call the appointments API and write a flattened CSV.
+DocOnline Appointments Fetcher
+
+On each run, prompts for:
+  - Doctor login credentials (email + password)
+  - Date range (start date and end date)
+
+Then fetches all fulfilled appointments in that date range and writes a CSV.
 
 Usage:
-  python fetch_appointments.py --page 1 --perPage 100 --headers-file headers.json --output appointments.csv
-
-Provide a JSON file with the headers the site requires (cookies, CSRF tokens). Alternatively set
-DOCL_HEADERS env var to the same JSON string.
-
-This file is intentionally single-file and uses only the Python standard library.
+  python fetch_appointments.py
+  python fetch_appointments.py --output my_report.csv
 """
 from __future__ import annotations
 
 import argparse
 import csv
+import datetime
+import getpass
 import gzip
 import json
 import logging
-import os
 import sys
-from typing import Any, Dict, List
-from urllib import request, parse, error
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from http.cookiejar import CookieJar
+from typing import Any, Dict, List, Optional, Tuple
+from urllib import error, parse, request
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 
-
-def load_headers(path: str | None) -> Dict[str, str]:
-    if path:
-        with open(path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-            if not isinstance(data, dict):
-                raise ValueError("headers file must contain a JSON object of header key/values")
-            return {k: str(v) for k, v in data.items()}
-
-    env = os.environ.get("DOCL_HEADERS") or os.environ.get("DOCT_HEADERS")
-    if env:
-        data = json.loads(env)
-        if not isinstance(data, dict):
-            raise ValueError("DOCL_HEADERS must be a JSON object string")
-        return {k: str(v) for k, v in data.items()}
-
-    return {}
+BASE_URL = "https://app.doconline.com"
+APPOINTMENTS_URL = f"{BASE_URL}/doctor/appointments/previous"
+PER_PAGE = 50
+DETAIL_WORKERS = 10  # parallel threads for fetching appointment details
 
 
-def flatten(obj: Any, parent: str = "") -> Dict[str, Any]:
-    out: Dict[str, Any] = {}
-    if isinstance(obj, dict):
-        for k, v in obj.items():
-            key = f"{parent}.{k}" if parent else k
-            out.update(flatten(v, key))
-    elif isinstance(obj, list):
-        if all(not isinstance(x, (dict, list)) for x in obj):
-            out[parent] = ",".join(str(x) for x in obj)
-        else:
-            out[parent] = json.dumps(obj, ensure_ascii=False)
-    else:
-        out[parent] = obj
-    return out
+# ---------------------------------------------------------------------------
+# Prompts
+# ---------------------------------------------------------------------------
+
+def prompt_credentials() -> tuple[str, str]:
+    print("=== DocOnline Login ===")
+    email = input("Email: ").strip()
+    password = getpass.getpass("Password: ")
+    return email, password
 
 
-def choose_records(data: Any) -> List[Any]:
-    # Special handling for DocOnline response structure
-    if isinstance(data, dict) and "data" in data:
-        inner = data["data"]
-        if isinstance(inner, dict) and "data" in inner and isinstance(inner["data"], list):
-            return inner["data"]
-        if isinstance(inner, list):
-            return inner
-    if isinstance(data, list):
-        return data
-    if not isinstance(data, dict):
-        return []
-    for key in ("appointments", "items", "rows", "results", "payload"):
-        if key in data and isinstance(data[key], list):
-            return data[key]
-    for v in data.values():
-        if isinstance(v, list):
-            return v
-    return []
+def prompt_date_range() -> tuple[datetime.date, datetime.date]:
+    print("\n=== Date Range ===")
+    while True:
+        try:
+            start = datetime.datetime.strptime(input("Start date (YYYY-MM-DD): ").strip(), "%Y-%m-%d").date()
+            break
+        except ValueError:
+            print("  Invalid format, please use YYYY-MM-DD.")
+    while True:
+        try:
+            end = datetime.datetime.strptime(input("End date   (YYYY-MM-DD): ").strip(), "%Y-%m-%d").date()
+            if end >= start:
+                break
+            print("  End date must be on or after start date.")
+        except ValueError:
+            print("  Invalid format, please use YYYY-MM-DD.")
+    return start, end
 
+
+# ---------------------------------------------------------------------------
+# Authentication
+# ---------------------------------------------------------------------------
+
+def login(email: str, password: str) -> Dict[str, str]:
+    """Authenticate with DocOnline and return session headers for API calls."""
+    jar = CookieJar()
+    opener = request.build_opener(request.HTTPCookieProcessor(jar))
+
+    # Step 1: fetch CSRF cookie (Laravel Sanctum)
+    logging.info("Fetching CSRF cookie…")
+    csrf_req = request.Request(
+        f"{BASE_URL}/sanctum/csrf-cookie",
+        headers={
+            "Accept": "application/json",
+            "Referer": f"{BASE_URL}/doctor",
+            "User-Agent": "Mozilla/5.0",
+            "X-Requested-With": "XMLHttpRequest",
+        },
+    )
+    try:
+        with opener.open(csrf_req, timeout=30):
+            pass
+    except error.HTTPError as e:
+        e.read()  # drain response body
+
+    def extract_xsrf() -> str:
+        for cookie in jar:
+            if cookie.name == "XSRF-TOKEN":
+                return parse.unquote(cookie.value)
+        return ""
+
+    xsrf_token = extract_xsrf()
+
+    # Step 2: POST credentials
+    logging.info("Logging in…")
+    payload = parse.urlencode({"email": email, "password": password}).encode()
+    login_req = request.Request(
+        f"{BASE_URL}/doctor/login",
+        data=payload,
+        headers={
+            "Accept": "application/json",
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Referer": f"{BASE_URL}/doctor",
+            "User-Agent": "Mozilla/5.0",
+            "X-Requested-With": "XMLHttpRequest",
+            "X-XSRF-TOKEN": xsrf_token,
+        },
+        method="POST",
+    )
+    try:
+        with opener.open(login_req, timeout=30):
+            pass
+        logging.info("Login successful.")
+    except error.HTTPError as e:
+        body = e.read().decode("utf-8", errors="ignore")
+        logging.error(f"Login failed: {e.code} {e.reason}")
+        print(f"\nLogin failed ({e.code}): {body[:300]}", file=sys.stderr)
+        sys.exit(1)
+
+    # Rebuild cookie string and get updated XSRF token
+    cookie_str = "; ".join(f"{c.name}={c.value}" for c in jar)
+    xsrf_token = extract_xsrf()
+
+    return {
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Encoding": "gzip, deflate, br",
+        "Cookie": cookie_str,
+        "DocOnline-Api": "2022-09-12",
+        "Referer": f"{BASE_URL}/doctor",
+        "User-Agent": (
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+            "AppleWebKit/605.1.15 (KHTML, like Gecko) "
+            "Version/26.3.1 Safari/605.1.15"
+        ),
+        "X-Requested-With": "XMLHttpRequest",
+        "X-XSRF-TOKEN": xsrf_token,
+    }
+
+
+# ---------------------------------------------------------------------------
+# HTTP helpers
+# ---------------------------------------------------------------------------
 
 def http_get(url: str, params: Dict[str, Any], headers: Dict[str, str], timeout: int = 60) -> Any:
     qs = parse.urlencode(params)
     full = f"{url}?{qs}" if qs else url
-    logging.info(f"Fetching URL: {full}")
+    logging.info(f"GET {full}")
     req = request.Request(full, headers=headers, method="GET")
     try:
         with request.urlopen(req, timeout=timeout) as resp:
-            info = resp.info()
             raw = resp.read()
-            logging.info(f"Successfully fetched {len(raw)} bytes from {full}")
-            # Handle gzip compressed responses
-            if info.get("Content-Encoding") == "gzip":
-                logging.info("Decompressing gzip response")
+            if resp.info().get("Content-Encoding") == "gzip":
                 raw = gzip.decompress(raw)
             return json.loads(raw.decode("utf-8"))
     except error.HTTPError as e:
         body = e.read().decode("utf-8", errors="ignore")
-        logging.error(f"HTTP error {e.code}: {e.reason} from {full}")
+        logging.error(f"HTTP {e.code}: {e.reason} — {full}")
         print(f"HTTP error {e.code}: {e.reason}", file=sys.stderr)
         print(body[:400], file=sys.stderr)
         sys.exit(3)
     except error.URLError as e:
-        logging.error(f"URL error: {e.reason} from {full}")
         print(f"URL error: {e.reason}", file=sys.stderr)
         sys.exit(2)
     except json.JSONDecodeError as e:
-        logging.error(f"Failed to parse JSON from response: {e} from {full}")
-        print("Failed to parse JSON from response:", e, file=sys.stderr)
+        print("Failed to parse JSON response:", e, file=sys.stderr)
         sys.exit(4)
-    except TimeoutError:
-        logging.error(f"Request timed out after {timeout} seconds for {full}")
-        print(f"Request timed out after {timeout} seconds, try increasing the timeout.", file=sys.stderr)
-        sys.exit(5)
 
 
-def write_csv(records: List[Any], out_path: str, headers_file: str | None) -> None:
-    # Filter for fulfilled records and map columns
-    filtered = [r for r in records if str(r.get("is_fulfilled", "")).strip().lower() == "fulfilled"]
-    import datetime
-    def convert_utc_to_ist(dt_str):
-        if not dt_str:
-            return ""
-        try:
-            # Try to parse ISO format, fallback to original string
-            dt = None
-            # Remove 'Z' if present
-            if dt_str.endswith('Z'):
-                dt_str = dt_str[:-1]
-            # Try parsing with fromisoformat
-            try:
-                dt = datetime.datetime.fromisoformat(dt_str)
-            except Exception:
-                # Try parsing with common formats
-                for fmt in ("%Y-%m-%dT%H:%M:%S.%f", "%Y-%m-%dT%H:%M:%S"):
-                    try:
-                        dt = datetime.datetime.strptime(dt_str, fmt)
-                        break
-                    except Exception:
+# ---------------------------------------------------------------------------
+# Data fetching
+# ---------------------------------------------------------------------------
+
+def fetch_fulfilled_in_range(
+    auth_headers: Dict[str, str],
+    start: datetime.date,
+    end: datetime.date,
+) -> List[Any]:
+    """Page through the appointments API and return fulfilled records in [start, end]."""
+    collected: List[Any] = []
+    page = 1
+
+    while True:
+        data = http_get(
+            APPOINTMENTS_URL,
+            {
+                "page": page,
+                "perPage": PER_PAGE,
+                "from_date": start.strftime("%Y-%m-%d"),
+                "to_date": end.strftime("%Y-%m-%d"),
+            },
+            auth_headers,
+        )
+
+        inner = data.get("data", {})
+        if isinstance(inner, dict):
+            records: List[Any] = inner.get("data", [])
+            last_page: int = int(inner.get("last_page", 1))
+        elif isinstance(inner, list):
+            records = inner
+            last_page = 1
+        else:
+            records = []
+            last_page = 1
+
+        if not records:
+            break
+
+        for r in records:
+            if str(r.get("is_fulfilled", "")).strip().lower() != "fulfilled":
+                continue
+            # Client-side date guard in case the API ignores date params
+            scheduled = r.get("scheduled_at", "")
+            if scheduled:
+                try:
+                    appt_date = datetime.datetime.fromisoformat(scheduled.rstrip("Z")).date()
+                    if not (start <= appt_date <= end):
                         continue
-            if dt is None:
-                return dt_str
-            dt_ist = dt + datetime.timedelta(hours=5, minutes=30)
-            return dt_ist.strftime("%Y-%m-%d %H:%M:%S")
+                except Exception:
+                    pass
+            collected.append(r)
+
+        logging.info(f"Page {page}/{last_page} — {len(collected)} fulfilled records so far")
+
+        if page >= last_page:
+            break
+        page += 1
+
+    return collected
+
+
+# ---------------------------------------------------------------------------
+# CSV writing
+# ---------------------------------------------------------------------------
+
+def convert_utc_to_ist(dt_str: str) -> str:
+    if not dt_str:
+        return ""
+    try:
+        s = dt_str.rstrip("Z")
+        dt = None
+        try:
+            dt = datetime.datetime.fromisoformat(s)
         except Exception:
+            for fmt in ("%Y-%m-%dT%H:%M:%S.%f", "%Y-%m-%dT%H:%M:%S"):
+                try:
+                    dt = datetime.datetime.strptime(s, fmt)
+                    break
+                except Exception:
+                    continue
+        if dt is None:
             return dt_str
+        return (dt + datetime.timedelta(hours=5, minutes=30)).strftime("%Y-%m-%d %H:%M:%S")
+    except Exception:
+        return dt_str
+
+
+def fetch_detail(booking_id: Any, auth_headers: Dict[str, str]) -> Tuple[Any, str, str]:
+    """Fetch follow-up date and diagnosis for a single booking. Returns (booking_id, follow_up_date, diagnosis_info)."""
+    follow_up_date = ""
+    diagnosis_info = ""
+    try:
+        detail = http_get(
+            f"{BASE_URL}/doctor/appointments/{booking_id}",
+            {},
+            auth_headers,
+        ).get("data", {})
+        if not isinstance(detail, dict):
+            detail = {}
+        follow_up_date = detail.get("follow_up_date", "") or ""
+        icd_codes = detail.get("icd_codes", [])
+        if not icd_codes and isinstance(detail.get("consultation_advice"), dict):
+            icd_codes = detail["consultation_advice"].get("icd_codes", [])
+        if isinstance(icd_codes, list):
+            diagnosis_info = ", ".join(
+                str(icd.get("description", ""))
+                for icd in icd_codes
+                if isinstance(icd, dict)
+            )
+    except Exception as e:
+        logging.warning(f"Could not fetch details for booking {booking_id}: {e}")
+    return booking_id, follow_up_date, diagnosis_info
+
+
+def write_csv(records: List[Any], out_path: str, auth_headers: Dict[str, str]) -> None:
+    cols = ["Booking Id", "MRN", "Name", "Age", "Gender", "Appointment Date", "Follow-up Date", "Diagnosis Info"]
+    total = len(records)
+    print(f"Fetching details for {total} records using {DETAIL_WORKERS} threads…")
+
+    # Fetch all appointment details in parallel
+    details_map: Dict[Any, Tuple[str, str]] = {}
+    booking_ids = [r.get("appointment_id", "") for r in records]
+    with ThreadPoolExecutor(max_workers=DETAIL_WORKERS) as pool:
+        futures = {
+            pool.submit(fetch_detail, bid, auth_headers): bid
+            for bid in booking_ids if bid
+        }
+        done = 0
+        for future in as_completed(futures):
+            bid, follow_up_date, diagnosis_info = future.result()
+            details_map[bid] = (follow_up_date, diagnosis_info)
+            done += 1
+            if done % 10 == 0 or done == total:
+                logging.info(f"Details fetched: {done}/{total}")
 
     with open(out_path, "w", newline="", encoding="utf-8") as f:
-        cols = ["Booking Id", "MRN", "Name", "Age", "Gender", "Appointment Date", "Follow-up Date", "Diagnosis Info"]
         writer = csv.DictWriter(f, fieldnames=cols)
         writer.writeheader()
-        # Load headers once for all detail API calls
-        detail_headers = load_headers(headers_file)
-        total_records = len(filtered)
-        for i, r in enumerate(filtered):
-            logging.info(f"Processing record {i+1}/{total_records}")
+        for r in records:
             user = r.get("user") or {}
             patient = r.get("patient") or {}
             booking_id = r.get("appointment_id", "")
-            follow_up_date = ""
-            diagnosis_info = ""
-            # Fetch details from second API
-            if booking_id:
-                try:
-                    details_url = f"https://app.doconline.com/doctor/appointments/{booking_id}"
-                    details_response = http_get(details_url, {}, detail_headers)
-                    details = details_response.get("data", {})
-                    if not isinstance(details, dict):
-                        details = {}
-
-                    # Extract follow-up date
-                    follow_up_date = details.get("follow_up_date", "")
-                    # Extract all icd_codes descriptions
-                    icd_codes = details.get("icd_codes", [])
-                    if not icd_codes and "consultation_advice" in details:
-                        advice = details["consultation_advice"]
-                        if isinstance(advice, dict):
-                            icd_codes = advice.get("icd_codes", [])
-                    if isinstance(icd_codes, list):
-                        diagnosis_info = ", ".join([str(icd.get("description", "")) for icd in icd_codes if isinstance(icd, dict)])
-                except Exception as e:
-                    logging.warning(f"Could not fetch details for booking {booking_id}: {e}")
-                    pass
-            out = {
+            follow_up_date, diagnosis_info = details_map.get(booking_id, ("", ""))
+            writer.writerow({
                 "Booking Id": booking_id,
                 "MRN": patient.get("mrn_no") or user.get("mrn_no") or "",
                 "Name": patient.get("full_name") or user.get("full_name") or "",
@@ -190,42 +326,32 @@ def write_csv(records: List[Any], out_path: str, headers_file: str | None) -> No
                 "Gender": patient.get("gender") or user.get("gender") or "",
                 "Appointment Date": convert_utc_to_ist(r.get("scheduled_at", "")),
                 "Follow-up Date": follow_up_date,
-                "Diagnosis Info": diagnosis_info
-            }
-            writer.writerow(out)
+                "Diagnosis Info": diagnosis_info,
+            })
 
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="Fetch appointments and write CSV (single-file)")
-    p.add_argument("--page", type=int, default=1)
-    p.add_argument("--perPage", type=int, default=100)
-    p.add_argument("--url", default="https://app.doconline.com/doctor/appointments/previous")
-    p.add_argument("--headers-file", help="Path to JSON file with headers")
-    p.add_argument("--output", default="appointments.csv")
-    p.add_argument("--output-json", help="Optional: save JSON response to file")
+    p = argparse.ArgumentParser(description="Fetch fulfilled appointments for a date range")
+    p.add_argument("--output", default="appointments.csv", help="Output CSV path (default: appointments.csv)")
     args = p.parse_args()
 
-    headers = load_headers(args.headers_file)
-    params = {"page": args.page, "perPage": args.perPage}
+    email, password = prompt_credentials()
+    auth_headers = login(email, password)
 
-    logging.info(f"GET {args.url} params={params}")
-    data = http_get(args.url, params, headers)
+    start, end = prompt_date_range()
+    print(f"\nFetching fulfilled appointments from {start} to {end}…")
 
-    if args.output_json:
-        logging.info(f"Writing JSON response to {args.output_json}")
-        with open(args.output_json, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
-
-    records = choose_records(data)
+    records = fetch_fulfilled_in_range(auth_headers, start, end)
     if not records:
-        if isinstance(data, dict):
-            records = [data]
-        else:
-            logging.warning("No records found in response.")
-            sys.exit(0)
+        print("No fulfilled appointments found in that date range.")
+        sys.exit(0)
 
-    write_csv(records, args.output, args.headers_file)
-    logging.info(f"Wrote {len(records)} rows to {args.output}")
+    write_csv(records, args.output, auth_headers)
+    print(f"\nDone. Wrote {len(records)} records to {args.output}")
 
 
 if __name__ == "__main__":

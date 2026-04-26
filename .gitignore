@@ -1,0 +1,11 @@
+# macOS
+.DS_Store
+
+# Output / sensitive files
+*.csv
+headers.json
+response.json
+
+# Python
+__pycache__/
+*.pyc
